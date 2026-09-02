@@ -1516,6 +1516,8 @@ class GraphExecSegmented : public GraphExecBase {
   //! parent's child entry signal (HwEventPatch::kExternalHwEvent). False when every
   //! level-0 segment already runs on that stream and in-order queue order is enough.
   bool needs_entry_wait_ = false;
+  //! True when ApplyCollapseSelection() folded every segment onto one stream.
+  bool collapsed_to_single_stream_ = false;
 };
 
 

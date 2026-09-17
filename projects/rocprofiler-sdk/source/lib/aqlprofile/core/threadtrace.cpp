@@ -342,6 +342,10 @@ _internal_aqlprofile_att_create_packets(aqlprofile_handle_t*                  ha
                     if(p->value < 1) return HSA_STATUS_ERROR_INVALID_ARGUMENT;
                     buffer_num = p->value;
                     break;
+                case AQLPROFILE_ATT_PARAMETER_NAME_ALL_VMIDS:
+                    trace_config.trace_all_vmids = p->value != 0;
+                    trace_config.vmIdMask        = trace_config.trace_all_vmids ? 1 : 0;
+                    break;
                 case HSA_VEN_AMD_AQLPROFILE_PARAMETER_NAME_PERFCOUNTER_MASK:
                     trace_config.perfMASK = p->value;
                     break;
@@ -659,6 +663,31 @@ _internal_aqlprofile_att_get_gpu_clock(aqlprofile_att_gpu_clock_t* out,
 }
 
 hsa_status_t
+_internal_aqlprofile_att_get_queue_control_packet(hsa_ext_amd_aql_pm4_packet_t* packet,
+                                                  aqlprofile_handle_t           handle,
+                                                  int                           enable)
+{
+    if(packet == nullptr) return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+
+    auto generic_manager = MemoryManager::GetManager(handle.handle);
+    auto* manager        = dynamic_cast<TraceMemoryManager*>(generic_manager.get());
+    if(manager == nullptr) return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+
+    aql_profile::Pm4Factory*  pm4_factory = aql_profile::Pm4Factory::Create(manager->AgentHandle());
+    pm4_builder::SqttBuilder* sqttbuilder = pm4_factory->GetSqttBuilder();
+    pm4_builder::CmdBuilder*  cmd_writer  = pm4_factory->GetCmdBuilder();
+    pm4_builder::CmdBuffer    commands;
+
+    sqttbuilder->BuildQueueThreadTraceEnable(&commands, enable != 0);
+    if(commands.Size() == 0) return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+
+    void* cmdbuffer = manager->AddExtraCmdBuf(commands.Size());
+    memcpy(cmdbuffer, commands.Data(), commands.Size());
+    aql_profile::PopulateAql(cmdbuffer, commands.Size(), cmd_writer, packet);
+    return HSA_STATUS_SUCCESS;
+}
+
+hsa_status_t
 _internal_aqlprofile_att_get_buffer_packets(uint64_t*                      header,
                                             hsa_ext_amd_aql_pm4_packet_t*  query_status,
                                             hsa_ext_amd_aql_pm4_packet_t** buffer_swap,
@@ -772,6 +801,29 @@ aqlprofile_att_get_gpu_clock(aqlprofile_att_gpu_clock_t* out,
     {
         return aql_profile_v2::_internal_aqlprofile_att_get_gpu_clock(
             out, handle, shader_engine_id);
+    } catch(hsa_status_t err)
+    {
+        ERR_LOGGING("{}", static_cast<int>(err));
+        return err;
+    } catch(std::exception& e)
+    {
+        ERR_LOGGING("{}", e.what());
+        return HSA_STATUS_ERROR;
+    } catch(...)
+    {
+        return HSA_STATUS_ERROR;
+    }
+}
+
+PUBLIC_API hsa_status_t
+aqlprofile_att_get_queue_control_packet(hsa_ext_amd_aql_pm4_packet_t* packet,
+                                        aqlprofile_handle_t           handle,
+                                        int                           enable)
+{
+    try
+    {
+        return aql_profile_v2::_internal_aqlprofile_att_get_queue_control_packet(
+            packet, handle, enable);
     } catch(hsa_status_t err)
     {
         ERR_LOGGING("{}", static_cast<int>(err));

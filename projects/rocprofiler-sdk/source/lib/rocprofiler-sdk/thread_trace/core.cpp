@@ -475,18 +475,10 @@ ThreadTracerAgent::start_thread_trace_locked()
         }
     }
 
-    // Submit without waiting so all agents can be started in parallel.
-    auto start_signal = att_queue_submit_signal_last(*queue, control_packet_copy->before_krn_pkt);
-    if(!start_signal)
-    {
-        active_traces.fetch_sub(1);
-        return nullptr;
-    }
     if(params.num_buffers > 1)
     {
-        // Emit the optional buffer header first so consumers can prime state
-        // before the main payload arrives. The header is chunk_index 0; the
-        // producer thread continues the sequence from 1.
+        auto start_packets = control_packet_copy->before_krn_pkt;
+        ROCP_FATAL_IF(start_packets.empty()) << "ATT start packet list is empty";
 
         auto worker_data         = std::make_shared<triple_buffer_shared_data_t>();
         worker_data->queue       = queue.get();  // non-owning; ThreadTracerAgent owns queue
@@ -496,15 +488,21 @@ ThreadTracerAgent::start_thread_trace_locked()
         for(size_t i = 0; i < worker_data->num_buffers; i++)
             worker_data->buffers[i].memory = worker_data->queue->cpu_buffers.at(i);
 
+        auto start_sync = std::make_shared<producer_start_sync_t>();
+
         auto producer_data             = triple_buffer_producer_data_t{};
         producer_data.producer_running = worker_flag;
         producer_data.submit_signal    = std::move(producer_signal);
         producer_data.control_packet   = std::move(control_packet_copy);
         producer_data.copy_data_fn     = att_queue_copy;
         producer_data.shared           = worker_data;
-        // gfx9 restarts the trace after a GPU buffer overflow.
+        producer_data.start_sync       = start_sync;
+        const auto* rocp_agent         = CHECK_NOTNULL(agent::get_agent(agent_id));
+        producer_data.gfx11_workarounds = ((rocp_agent->gfx_target_version / 10000) % 100) == 11;
+        // gfx9 restarts the trace after a GPU buffer overflow. Keep the same recovery enabled on
+        // gfx11 as a safety net because its SQTT engine clears CTRL.MODE itself on packet loss.
         producer_data.restart_on_gpu_full =
-            CHECK_NOTNULL(agent::get_agent(agent_id))->gfx_target_version < 100000;
+            rocp_agent->gfx_target_version < 100000 || producer_data.gfx11_workarounds;
         producer_data.buffer_packets = std::move(buffer_packets);
         producer_data.restart_trace  = [this](auto& snapshot) {
             auto snapshot_lock = std::unique_lock{trace_resources_mut};
@@ -515,14 +513,8 @@ ThreadTracerAgent::start_thread_trace_locked()
             return att_queue_submit_packets(*queue, snapshot->before_krn_pkt);
         };
 
-        // Other call sites (kfd, internal_threading) wrap each std::thread
-        // creation in its own pre/post pair, so match that convention.
-        internal_threading::notify_pre_internal_thread_create(ROCPROFILER_LIBRARY);
-        producer = std::thread{producer_loop, std::move(producer_data)};
-        internal_threading::notify_post_internal_thread_create(ROCPROFILER_LIBRARY);
-
-        // One consumer thread per slot. Each thread owns a single slot and
-        // waits on its per-slot cv; callbacks run in parallel across slots.
+        // Spawn consumers and producer before submitting hardware SQTT start packets so thread
+        // creation and OS scheduling cannot burn the initial buffer-fill window.
         consumers.reserve(params.num_buffers);
         for(size_t i = 0; i < params.num_buffers; i++)
         {
@@ -536,6 +528,44 @@ ThreadTracerAgent::start_thread_trace_locked()
             consumers.emplace_back(consumer_loop, std::move(consumer_data));
             internal_threading::notify_post_internal_thread_create(ROCPROFILER_LIBRARY);
         }
+
+        // Other call sites (kfd, internal_threading) wrap each std::thread
+        // creation in its own pre/post pair, so match that convention.
+        internal_threading::notify_pre_internal_thread_create(ROCPROFILER_LIBRARY);
+        producer = std::thread{producer_loop, std::move(producer_data)};
+        internal_threading::notify_post_internal_thread_create(ROCPROFILER_LIBRARY);
+
+        {
+            auto lk = std::unique_lock{start_sync->mut};
+            start_sync->cv.wait(lk, [&]() { return start_sync->ready.load(std::memory_order_acquire); });
+        }
+
+        // Submit without waiting so all agents can be started in parallel.
+        auto start_signal = att_queue_submit_signal_last(*queue, start_packets);
+        {
+            auto lk = std::unique_lock{start_sync->mut};
+            start_sync->state.store(start_signal ? 1 : -1, std::memory_order_release);
+        }
+        start_sync->cv.notify_one();
+
+        if(!start_signal)
+        {
+            if(producer.joinable()) producer.join();
+            for(auto& t : consumers)
+                if(t.joinable()) t.join();
+            consumers.clear();
+            active_traces.fetch_sub(1);
+            return nullptr;
+        }
+        return start_signal;
+    }
+
+    // Submit without waiting so all agents can be started in parallel.
+    auto start_signal = att_queue_submit_signal_last(*queue, control_packet_copy->before_krn_pkt);
+    if(!start_signal)
+    {
+        active_traces.fetch_sub(1);
+        return nullptr;
     }
     return start_signal;
 }

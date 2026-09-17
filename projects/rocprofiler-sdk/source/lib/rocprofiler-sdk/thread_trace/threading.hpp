@@ -106,6 +106,17 @@ struct triple_buffer_consumer_data_t
     size_t slot_index{0};
 };
 
+/// Optional startup handshake so the caller can spawn the producer thread
+/// before submitting hardware SQTT start packets without letting poll #1
+/// race ahead of the start packet in the AQL ring.
+struct producer_start_sync_t
+{
+    std::mutex              mut{};
+    std::condition_variable cv{};
+    std::atomic<bool>       ready{false};
+    std::atomic<int>        state{0};  // 0 = waiting, 1 = started, -1 = aborted
+};
+
 /// Parameters passed into the producer worker thread.
 struct triple_buffer_producer_data_t
 {
@@ -114,6 +125,7 @@ struct triple_buffer_producer_data_t
     signal_ptr_t                                 submit_signal{};
     std::unique_ptr<hsa::TraceControlAQLPacket>  control_packet{};
     std::shared_ptr<triple_buffer_shared_data_t> shared{};
+    std::shared_ptr<producer_start_sync_t>       start_sync{};
     /// On a GPU buffer overflow, stop, drain and restart the trace as on a CPU overflow.
     /// Otherwise the queue is disabled.
     bool restart_on_gpu_full{false};
@@ -121,6 +133,7 @@ struct triple_buffer_producer_data_t
     std::vector<std::unique_ptr<hsa::SQTTBufferingPackets>> buffer_packets{};
 
     std::function<bool(std::unique_ptr<hsa::TraceControlAQLPacket>&)> restart_trace{};
+    bool                                         gfx11_workarounds{false};
 };
 
 // The destructor state is terminal and prevents a stopped trace from being re-enabled.

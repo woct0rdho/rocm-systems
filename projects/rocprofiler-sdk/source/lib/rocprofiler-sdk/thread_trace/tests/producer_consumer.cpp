@@ -152,7 +152,8 @@ start_threads(rocprofiler_thread_trace_shader_data_callback_t cb_fn,
               drain_t                                         drain_fn            = {},
               query_clock_t                                   clock               = {},
               size_t                                          shader_engine_count = 1,
-              size_t                                          num_buffers = MOCK_NUM_BUFFERS)
+              size_t                                          num_buffers = MOCK_NUM_BUFFERS,
+              std::shared_ptr<producer_start_sync_t>          start_sync  = {})
 {
     // Build a synthetic queue + packet stack that mimics the runtime so we can
     // exercise the producer/consumer pairing without a real GPU.
@@ -219,6 +220,7 @@ start_threads(rocprofiler_thread_trace_shader_data_callback_t cb_fn,
     producer_data.control_packet   = std::move(control_packet);
     producer_data.copy_data_fn     = copy_data_mock;
     producer_data.shared           = worker_data;
+    producer_data.start_sync       = std::move(start_sync);
     producer_data.buffer_packets   = std::move(mock_buffer);
     producer_data.restart_trace    = [queue = mock_queue.get()](auto& packet) {
         return att_queue_submit_packets(*queue, packet->before_krn_pkt);
@@ -542,10 +544,51 @@ TEST(thread_trace, multiple_calls)
     threads.flag->store(rocprofiler::thread_trace::WORKER_FLAG_STOP);
     threads.join_all();
 
-    // The producer always emits a 32-byte warmup header at chunk_index 0 before
-    // any GPU-sourced buffers, so user-visible bytes include that header.
-    constexpr size_t HEADER_BYTES = 4 * sizeof(uint64_t);
-    EXPECT_EQ(data_received.load(), status_called.load() * BUFFER_SIZE + HEADER_BYTES);
+    // Some architectures expose an optional 32-byte decoder warmup header while
+    // gfx115x reports no header. In either case, every GPU status result must
+    // contribute one complete buffer and any extra framing must be exactly the header.
+    constexpr size_t HEADER_BYTES    = 4 * sizeof(uint64_t);
+    const auto       payload_bytes   = status_called.load() * BUFFER_SIZE;
+    const auto       received_bytes  = data_received.load();
+    ASSERT_GE(received_bytes, payload_bytes);
+    const auto framing_bytes = received_bytes - payload_bytes;
+    EXPECT_TRUE(framing_bytes == 0 || framing_bytes == HEADER_BYTES);
+}
+
+TEST(thread_trace, reduced_gpu_buffer_capacity)
+{
+    rocprofiler::thread_trace::test_init();
+    constexpr size_t REPORTED_SIZE = rocprofiler::thread_trace::MOCK_BUFFER_SIZE - (63 * 4096);
+
+    auto reported_size_received = std::atomic<bool>{false};
+    auto fetch_cb = [](rocprofiler_thread_trace_shader_data_t shader_data,
+                       rocprofiler_user_data_t                userdata) {
+        if(shader_data.data_size == REPORTED_SIZE)
+            static_cast<std::atomic<bool>*>(userdata.ptr)->store(true);
+    };
+
+    auto input_buffer = std::vector<std::byte>(REPORTED_SIZE);
+    auto status_sent  = std::atomic<bool>{false};
+    auto return_reduced_status = [&]() -> std::optional<rocprofiler::hsa::sqtt_buffer_status_t> {
+        if(status_sent.exchange(true)) return std::nullopt;
+
+        auto status = rocprofiler::hsa::sqtt_buffer_status_t{};
+        status.data = input_buffer.data();
+        status.size = REPORTED_SIZE;
+        return status;
+    };
+
+    auto userdata = rocprofiler_user_data_t{.ptr = &reported_size_received};
+    auto threads  = rocprofiler::thread_trace::start_threads(
+        fetch_cb, return_reduced_status, userdata);
+
+    while(!reported_size_received.load())
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
+    threads.flag->store(rocprofiler::thread_trace::WORKER_FLAG_STOP);
+    threads.join_all();
+
+    EXPECT_TRUE(reported_size_received.load());
 }
 
 TEST(thread_trace, read_offset)
@@ -558,7 +601,7 @@ TEST(thread_trace, read_offset)
 
     auto fetch_cb = [](rocprofiler_thread_trace_shader_data_t shader_data,
                        rocprofiler_user_data_t                userdata) {
-        if(shader_data.chunk_index > 0 && shader_data.read_offset != 0)
+        if(shader_data.read_offset != 0)
             static_cast<std::atomic<uint64_t>*>(userdata.ptr)->store(shader_data.read_offset);
     };
 
@@ -645,25 +688,31 @@ TEST(thread_trace, data_integrity)
     threads.flag->store(rocprofiler::thread_trace::WORKER_FLAG_STOP);
     threads.join_all();
 
-    // The producer always emits a 32-byte warmup header at chunk_index 0 ahead
-    // of the GPU-sourced chunks; the test verifies the trailing real chunks.
+    // The decoder warmup header is architecture-dependent. Classify callbacks by
+    // size instead of assuming chunk_index 0 is framing: on gfx115x, chunk 0 is
+    // the first real GPU buffer.
     constexpr size_t HEADER_BYTES = 4 * sizeof(uint64_t);
 
-    size_t total_words = 0;
-    for(const auto& [idx, chunk] : state.chunks)
+    size_t total_words   = 0;
+    size_t framing_bytes = 0;
+    for(const auto& [_, chunk] : state.chunks)
     {
-        if(idx == 0) continue;  // warmup header, not a GPU chunk
-        total_words += chunk.size();
+        const auto chunk_bytes = chunk.size() * sizeof(size_t);
+        if(chunk_bytes == BUFFER_SIZE)
+            total_words += chunk.size();
+        else
+            framing_bytes += chunk_bytes;
     }
     EXPECT_EQ(total_words * sizeof(size_t), status_called.load() * BUFFER_SIZE);
-    EXPECT_EQ(state.chunks.at(0).size() * sizeof(size_t), HEADER_BYTES);
+    EXPECT_TRUE(framing_bytes == 0 || framing_bytes == HEADER_BYTES);
 
-    // std::map iterates in chunk_index order; skipping the header chunk, the
-    // reassembled stream must be the strictly increasing sequence 0, 1, 2, ...
+    // std::map iterates in chunk_index order. Reassembling only full GPU chunks
+    // must produce the strictly increasing sequence 0, 1, 2, ... regardless of
+    // whether an optional header occupied chunk_index 0.
     size_t expected = 0;
-    for(const auto& [idx, chunk] : state.chunks)
+    for(const auto& [_, chunk] : state.chunks)
     {
-        if(idx == 0) continue;
+        if(chunk.size() * sizeof(size_t) != BUFFER_SIZE) continue;
         for(size_t v : chunk)
         {
             ASSERT_EQ(expected, v);
@@ -1001,4 +1050,90 @@ TEST(thread_trace, buffer_alternation)
         << "Expected at least 2 buffer addresses to demonstrate alternation";
     EXPECT_LE(callback_state.buffer_addresses.size(), rocprofiler::thread_trace::MOCK_NUM_BUFFERS)
         << "Should not exceed the configured number of staging buffers";
+}
+
+TEST(thread_trace, producer_start_sync_gates_first_poll_and_abort)
+{
+    using namespace rocprofiler::thread_trace;
+    test_init();
+
+    static std::atomic<int> submissions{0};
+    auto count_submit = [](const att_queue_t&, hsa_ext_amd_aql_pm4_packet_t*, att_signal_t*) {
+        submissions.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    };
+    auto count_cb = [](rocprofiler_thread_trace_shader_data_t, rocprofiler_user_data_t userdata) {
+        static_cast<std::atomic<int>*>(userdata.ptr)->fetch_add(1, std::memory_order_relaxed);
+    };
+    auto always_null = []() -> std::optional<rocprofiler::hsa::sqtt_buffer_status_t> {
+        return std::nullopt;
+    };
+
+    // 1. Release path: producer reaches ready before submitting poll #1, then polls once released.
+    {
+        submissions.store(0);
+        auto callbacks  = std::atomic<int>{0};
+        auto start_sync = std::make_shared<producer_start_sync_t>();
+        auto threads    = start_threads(count_cb,
+                                     always_null,
+                                     {.ptr = &callbacks},
+                                     count_submit,
+                                     {},
+                                     {},
+                                     1,
+                                     MOCK_NUM_BUFFERS,
+                                     start_sync);
+
+        {
+            auto lk = std::unique_lock{start_sync->mut};
+            start_sync->cv.wait(
+                lk, [&]() { return start_sync->ready.load(std::memory_order_acquire); });
+        }
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        EXPECT_EQ(submissions.load(), 0);
+        EXPECT_EQ(callbacks.load(), 0);
+
+        {
+            auto lk = std::unique_lock{start_sync->mut};
+            start_sync->state.store(1, std::memory_order_release);
+        }
+        start_sync->cv.notify_one();
+
+        for(int i = 0; i < 2000 && submissions.load() == 0; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        EXPECT_GT(submissions.load(), 0);
+
+        threads.flag->store(WORKER_FLAG_STOP);
+        threads.join_all();
+        EXPECT_GT(callbacks.load(), 0);
+    }
+
+    // 2. Abort path: failed start submission wakes producer and exits with zero queue submissions.
+    {
+        submissions.store(0);
+        auto callbacks  = std::atomic<int>{0};
+        auto start_sync = std::make_shared<producer_start_sync_t>();
+        auto threads    = start_threads(count_cb,
+                                     always_null,
+                                     {.ptr = &callbacks},
+                                     count_submit,
+                                     {},
+                                     {},
+                                     1,
+                                     MOCK_NUM_BUFFERS,
+                                     start_sync);
+
+        {
+            auto lk = std::unique_lock{start_sync->mut};
+            start_sync->cv.wait(
+                lk, [&]() { return start_sync->ready.load(std::memory_order_acquire); });
+            start_sync->state.store(-1, std::memory_order_release);
+        }
+        start_sync->cv.notify_one();
+
+        threads.join_all();
+        EXPECT_EQ(submissions.load(), 0);
+        EXPECT_EQ(callbacks.load(), 0);
+    }
 }

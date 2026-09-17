@@ -1,6 +1,8 @@
 // Copyright © Advanced Micro Devices, Inc., or its affiliates.
 // SPDX-License-Identifier: MIT
 
+#include "lib/aqlprofile/def/gpu_block_info.h"
+#include "lib/aqlprofile/def/gfx11_def.h"
 #include "lib/aqlprofile/pm4/trace_config.h"
 
 #include <gtest/gtest.h>
@@ -200,6 +202,31 @@ TEST_F(SqttBuilderTest, BufferAlignmentAndBlockSize)
 
     // Test write pointer block size
     EXPECT_EQ(builder.GetWritePtrBlk(), 32);  // 32-byte blocks
+}
+
+TEST_F(SqttBuilderTest, Gfx115xPrimitivesUseStatus2AndDoubleBufferBits)
+{
+    using gfxip::gfx11::gfx115x_sqtt_prim;
+
+    EXPECT_FALSE(gfx115x_sqtt_prim::SQ_THREAD_TRACE_STATUS2_ADDR ==
+                 gfx115x_sqtt_prim::SQ_THREAD_TRACE_STATUS_ADDR);
+    EXPECT_EQ(gfx115x_sqtt_prim::TT_CONTROL_FULL_MASK,
+              SQ_THREAD_TRACE_STATUS2__BUF0_FULL_MASK | SQ_THREAD_TRACE_STATUS2__BUF1_FULL_MASK);
+    EXPECT_EQ(gfx115x_sqtt_prim::TT_LOCKDOWN_FAIL,
+              SQ_THREAD_TRACE_STATUS2__PACKET_LOST_BUF_NO_LOCKDOWN_MASK);
+    EXPECT_FALSE(gfx115x_sqtt_prim::SQ_THREAD_TRACE_BUF1_BASE_LO_ADDR == Register{});
+    EXPECT_FALSE(gfx115x_sqtt_prim::SQ_THREAD_TRACE_BUF1_SIZE_ADDR == Register{});
+    EXPECT_TRUE(gfx115x_sqtt_prim::SQ_THREAD_TRACE_BUF1_BASE_HI_ADDR == Register{});
+
+    EXPECT_EQ(gfx115x_sqtt_prim::sqtt_ctrl_value(true, true) &
+                  SQ_THREAD_TRACE_CTRL__DOUBLE_BUFFER_MASK,
+              SQ_THREAD_TRACE_CTRL__DOUBLE_BUFFER_MASK);
+    EXPECT_EQ(gfx115x_sqtt_prim::sqtt_ctrl_value(true, false) &
+                  SQ_THREAD_TRACE_CTRL__DOUBLE_BUFFER_MASK,
+              0u);
+
+    EXPECT_TRUE(gfxip::gfx11::gfx11_cntx_prim::SQ_THREAD_TRACE_STATUS2_ADDR == Register{});
+    EXPECT_EQ(gfxip::gfx11::gfx11_cntx_prim::TT_CONTROL_FULL_MASK, 0u);
 }
 
 }  // namespace pm4_builder

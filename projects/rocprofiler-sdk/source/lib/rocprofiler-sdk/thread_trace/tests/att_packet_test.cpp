@@ -39,6 +39,7 @@
 #include "lib/common/logging.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -73,6 +74,7 @@ test_init()
         rocprofiler::hsa::copy_table(table.amd_ext_, 0);
         agent::construct_agent_cache(&table);
         hsa::get_queue_controller()->init(get_api_table(), get_ext_table());
+        thread_trace::initialize(&table);
         return true;
     };
     [[maybe_unused]] static bool run_once = init();
@@ -835,6 +837,339 @@ TEST(thread_trace, triple_buffer_multiple_shader)
         ROCPROFILER_AGENT_INFO_VERSION_0, configure_agents, sizeof(rocprofiler_agent_t), &ctx);
     ASSERT_EQ(status, ROCPROFILER_STATUS_SUCCESS);
 
+    context::pop_client(1);
+}
+
+TEST(thread_trace, resource_deinit_drains_active_device_trace)
+{
+    ASSERT_EQ(hsa_init(), HSA_STATUS_SUCCESS);
+    test_init();
+
+    registration::init_logging();
+    registration::set_init_status(-1);
+    context::push_client(1);
+
+    rocprofiler_context_id_t ctx{0};
+    ROCPROFILER_CALL(rocprofiler_create_context(&ctx), "context creation failed");
+
+    auto agents = hsa::get_queue_controller()->get_supported_agents();
+    ASSERT_GT(agents.size(), 0);
+    const auto& agent = agents.begin()->second;
+
+    auto parameters = std::vector<rocprofiler_thread_trace_parameter_t>{};
+    parameters.push_back({ROCPROFILER_THREAD_TRACE_PARAMETER_TARGET_CU, {1}});
+    parameters.push_back({ROCPROFILER_THREAD_TRACE_PARAMETER_SHADER_ENGINE_MASK, {1}});
+    parameters.push_back({ROCPROFILER_THREAD_TRACE_PARAMETER_BUFFER_SIZE, {0x100000}});
+    // The default resource mode defers ATT resource creation until a code object
+    // is registered; this test starts and drains a device trace directly.
+    parameters.push_back({ROCPROFILER_THREAD_TRACE_PARAMETER_RESOURCE_MODE,
+                          {ROCPROFILER_THREAD_TRACE_PARAMETER_RESOURCE_MODE_HSA}});
+
+    auto callback_count = std::atomic<size_t>{0};
+    auto userdata       = rocprofiler_user_data_t{.ptr = &callback_count};
+    ROCPROFILER_CALL(
+        rocprofiler_configure_device_thread_trace_service(
+            ctx,
+            agent.get_rocp_agent()->id,
+            parameters.data(),
+            parameters.size(),
+            [](rocprofiler_thread_trace_shader_data_t, rocprofiler_user_data_t data) {
+                static_cast<std::atomic<size_t>*>(data.ptr)->fetch_add(1);
+            },
+            userdata),
+        "configure device ATT");
+
+    auto* registered_context = context::get_mutable_registered_context(ctx);
+    ASSERT_NE(registered_context, nullptr);
+    auto* tracer = registered_context->device_thread_trace.get();
+    ASSERT_NE(tracer, nullptr);
+
+    tracer->resource_init();
+
+    ASSERT_FALSE(tracer->get_agents().empty());
+    for(const auto& [_, agent_tracer] : tracer->get_agents())
+    {
+        const auto has_all_vmids = std::any_of(
+            agent_tracer->factory->aql_params.begin(),
+            agent_tracer->factory->aql_params.end(),
+            [](const auto& parameter) {
+                return parameter.parameter_name ==
+                           static_cast<hsa_ven_amd_aqlprofile_parameter_name_t>(
+                               AQLPROFILE_ATT_PARAMETER_NAME_ALL_VMIDS) &&
+                       parameter.value == 1;
+            });
+        EXPECT_TRUE(has_all_vmids);
+
+        auto queue_enable_packet = agent_tracer->get_queue_enable_packet();
+        ASSERT_NE(queue_enable_packet, nullptr);
+        queue_enable_packet->populate_before();
+        EXPECT_EQ(queue_enable_packet->before_krn_pkt.size(), 1);
+        EXPECT_TRUE(queue_enable_packet->after_krn_pkt.empty());
+
+        if(agent_tracer->requires_application_queue_control())
+        {
+            auto queue_start_packet = agent_tracer->get_queue_start_packet();
+            ASSERT_NE(queue_start_packet, nullptr);
+            EXPECT_TRUE(queue_start_packet->before_krn_pkt.empty());
+            queue_start_packet->populate_before();
+            EXPECT_FALSE(queue_start_packet->before_krn_pkt.empty());
+            EXPECT_TRUE(queue_start_packet->after_krn_pkt.empty());
+        }
+    }
+
+    ROCPROFILER_CALL(rocprofiler_start_context(ctx), "context start failed");
+    // The production HSA-table registration path performs this replay after
+    // queue infrastructure initialization. The unit fixture installs those
+    // tables directly, so model the same handoff explicitly.
+    thread_trace::start_active_contexts();
+    for(const auto& [_, agent_tracer] : tracer->get_agents())
+        EXPECT_EQ(agent_tracer->active_trace_count(), 1);
+
+    // Exercise the process-finalization invariant directly: resource teardown
+    // must wait for the stop packet and perform final iteration before agents
+    // are destroyed.
+    tracer->resource_deinit();
+    EXPECT_TRUE(tracer->get_agents().empty());
+    EXPECT_GT(callback_count.load(), 0);
+
+    ROCPROFILER_CALL(rocprofiler_stop_context(ctx), "context stop failed");
+    context::pop_client(1);
+}
+
+TEST(thread_trace, device_queue_activation_and_unlocked_stop)
+{
+    ASSERT_EQ(hsa_init(), HSA_STATUS_SUCCESS);
+    test_init();
+
+    registration::init_logging();
+    registration::set_init_status(-1);
+    context::push_client(1);
+
+    rocprofiler_context_id_t ctx{0};
+    ROCPROFILER_CALL(rocprofiler_create_context(&ctx), "context creation failed");
+
+    auto* controller = CHECK_NOTNULL(hsa::get_queue_controller());
+    auto  agents     = controller->get_supported_agents();
+    ASSERT_GT(agents.size(), 0);
+    const auto& agent = agents.begin()->second;
+
+    struct callback_state_t
+    {
+        thread_trace::DeviceThreadTracer* tracer{nullptr};
+        rocprofiler_agent_id_t            agent_id{};
+        std::atomic<size_t>               callbacks{0};
+        std::atomic<bool>                 reentered_agent_mut{false};
+    };
+    auto cb_state     = callback_state_t{};
+    cb_state.agent_id = agent.get_rocp_agent()->id;
+
+    auto parameters = std::vector<rocprofiler_thread_trace_parameter_t>{};
+    parameters.push_back({ROCPROFILER_THREAD_TRACE_PARAMETER_TARGET_CU, {1}});
+    parameters.push_back({ROCPROFILER_THREAD_TRACE_PARAMETER_SHADER_ENGINE_MASK, {1}});
+    parameters.push_back({ROCPROFILER_THREAD_TRACE_PARAMETER_BUFFER_SIZE, {0x100000}});
+    parameters.push_back({ROCPROFILER_THREAD_TRACE_PARAMETER_RESOURCE_MODE,
+                          {ROCPROFILER_THREAD_TRACE_PARAMETER_RESOURCE_MODE_HSA}});
+
+    ROCPROFILER_CALL(
+        rocprofiler_configure_device_thread_trace_service(
+            ctx,
+            agent.get_rocp_agent()->id,
+            parameters.data(),
+            parameters.size(),
+            [](rocprofiler_thread_trace_shader_data_t, rocprofiler_user_data_t data) {
+                auto* state = static_cast<callback_state_t*>(data.ptr);
+                state->callbacks.fetch_add(1);
+                // Re-entering agent_mut and stop_context() from the shader callback must not
+                // deadlock or double-drain.
+                if(state->tracer->has_agent(state->agent_id))
+                    state->reentered_agent_mut.store(true);
+                state->tracer->stop_context();
+            },
+            rocprofiler_user_data_t{.ptr = &cb_state}),
+        "configure device ATT");
+
+    auto* registered_context = context::get_mutable_registered_context(ctx);
+    ASSERT_NE(registered_context, nullptr);
+    auto* tracer = registered_context->device_thread_trace.get();
+    ASSERT_NE(tracer, nullptr);
+    cb_state.tracer = tracer;
+
+    tracer->resource_init();
+
+    hsa_queue_t* raw_q1 = nullptr;
+    hsa_queue_t* raw_q2 = nullptr;
+    ASSERT_EQ(hsa_queue_create(agent.get_hsa_agent(),
+                               64,
+                               HSA_QUEUE_TYPE_MULTI,
+                               nullptr,
+                               nullptr,
+                               UINT32_MAX,
+                               UINT32_MAX,
+                               &raw_q1),
+              HSA_STATUS_SUCCESS);
+    ASSERT_EQ(hsa_queue_create(agent.get_hsa_agent(),
+                               64,
+                               HSA_QUEUE_TYPE_MULTI,
+                               nullptr,
+                               nullptr,
+                               UINT32_MAX,
+                               UINT32_MAX,
+                               &raw_q2),
+              HSA_STATUS_SUCCESS);
+
+    auto q1 = std::make_unique<hsa::Queue>(agent,
+                                           controller->get_core_table(),
+                                           controller->get_ext_table(),
+                                           raw_q1,
+                                           [](write_interceptor_t, void*) {});
+    auto q2 = std::make_unique<hsa::Queue>(agent,
+                                           controller->get_core_table(),
+                                           controller->get_ext_table(),
+                                           raw_q2,
+                                           [](write_interceptor_t, void*) {});
+    const auto* q1_ptr = q1.get();
+    const auto* q2_ptr = q2.get();
+    controller->add_queue(raw_q1, std::move(q1), true, false);
+    controller->add_queue(raw_q2, std::move(q2), true, false);
+
+    ROCPROFILER_CALL(rocprofiler_start_context(ctx), "context start failed");
+    thread_trace::start_active_contexts();
+
+    auto write_cb = decltype(hsa::queue_callbacks_t::write_interceptor){};
+    controller->iterate_callbacks(
+        [&](hsa::ClientID, const hsa::QueueController::agent_callback_tuple_t& tuple) {
+            const auto& cb = std::get<1>(tuple);
+            if(cb.write_interceptor) write_cb = cb.write_interceptor;
+        });
+    ASSERT_TRUE(static_cast<bool>(write_cb));
+
+    const auto& agent_tracer = tracer->get_agents().at(agent.get_rocp_agent()->id);
+    if(agent_tracer->requires_application_queue_control())
+    {
+        auto dummy_pkt  = hsa::rocprofiler_packet{};
+        auto dummy_ud   = rocprofiler_user_data_t{};
+        auto dummy_corr = hsa::queue_info_session_t::external_corr_id_map_t{};
+
+        // First dispatch on q1 receives the populated full start packet.
+        auto first = write_cb(*q1_ptr, dummy_pkt, 0, 1, &dummy_ud, dummy_corr, nullptr);
+        ASSERT_NE(first.packet, nullptr);
+        EXPECT_TRUE(first.serialize);
+        EXPECT_FALSE(first.packet->before_krn_pkt.empty());
+
+        // Subsequent dispatch on already-activated q1 skips redundant re-injection.
+        auto repeat_q1 = write_cb(*q1_ptr, dummy_pkt, 0, 2, &dummy_ud, dummy_corr, nullptr);
+        EXPECT_EQ(repeat_q1.packet, nullptr);
+        EXPECT_FALSE(repeat_q1.serialize);
+
+        // First dispatch on q2 receives a populated queue-local enable packet.
+        auto first_q2 = write_cb(*q2_ptr, dummy_pkt, 0, 3, &dummy_ud, dummy_corr, nullptr);
+        ASSERT_NE(first_q2.packet, nullptr);
+        EXPECT_FALSE(first_q2.serialize);
+        EXPECT_EQ(first_q2.packet->before_krn_pkt.size(), 1u);
+
+        // Subsequent dispatch on q2 also skips redundant re-injection.
+        auto repeat_q2 = write_cb(*q2_ptr, dummy_pkt, 0, 4, &dummy_ud, dummy_corr, nullptr);
+        EXPECT_EQ(repeat_q2.packet, nullptr);
+        EXPECT_FALSE(repeat_q2.serialize);
+    }
+
+    tracer->stop_context();
+    const auto callbacks_after_first_stop = cb_state.callbacks.load();
+    EXPECT_GT(callbacks_after_first_stop, 0u);
+    EXPECT_TRUE(cb_state.reentered_agent_mut.load());
+
+    // Repeated stop must be a safe idempotent no-op.
+    tracer->stop_context();
+    EXPECT_EQ(cb_state.callbacks.load(), callbacks_after_first_stop);
+
+    tracer->resource_deinit();
+    controller->destroy_queue(raw_q1);
+    controller->destroy_queue(raw_q2);
+    ASSERT_EQ(hsa_queue_destroy(raw_q1), HSA_STATUS_SUCCESS);
+    ASSERT_EQ(hsa_queue_destroy(raw_q2), HSA_STATUS_SUCCESS);
+
+    ROCPROFILER_CALL(rocprofiler_stop_context(ctx), "context stop failed");
+    context::pop_client(1);
+}
+
+TEST(thread_trace, multi_buffer_activates_newly_created_queue)
+{
+    ASSERT_EQ(hsa_init(), HSA_STATUS_SUCCESS);
+    test_init();
+
+    registration::init_logging();
+    registration::set_init_status(-1);
+    context::push_client(1);
+
+    rocprofiler_context_id_t ctx{0};
+    ROCPROFILER_CALL(rocprofiler_create_context(&ctx), "context creation failed");
+
+    auto* controller = CHECK_NOTNULL(hsa::get_queue_controller());
+    auto  agents     = controller->get_supported_agents();
+    ASSERT_GT(agents.size(), 0);
+    const auto& agent = agents.begin()->second;
+
+    auto parameters = std::vector<rocprofiler_thread_trace_parameter_t>{};
+    parameters.push_back({ROCPROFILER_THREAD_TRACE_PARAMETER_TARGET_CU, {1}});
+    parameters.push_back({ROCPROFILER_THREAD_TRACE_PARAMETER_SHADER_ENGINE_MASK, {1}});
+    parameters.push_back({ROCPROFILER_THREAD_TRACE_PARAMETER_BUFFER_SIZE, {0x100000}});
+    parameters.push_back({ROCPROFILER_THREAD_TRACE_PARAMETER_NUM_BUFFERS, {3}});
+    parameters.push_back({ROCPROFILER_THREAD_TRACE_PARAMETER_RESOURCE_MODE,
+                          {ROCPROFILER_THREAD_TRACE_PARAMETER_RESOURCE_MODE_HSA}});
+
+    ROCPROFILER_CALL(
+        rocprofiler_configure_device_thread_trace_service(
+            ctx,
+            agent.get_rocp_agent()->id,
+            parameters.data(),
+            parameters.size(),
+            [](rocprofiler_thread_trace_shader_data_t, rocprofiler_user_data_t) {},
+            rocprofiler_user_data_t{}),
+        "configure multi-buffer device ATT");
+
+    auto* registered_context = context::get_mutable_registered_context(ctx);
+    ASSERT_NE(registered_context, nullptr);
+    auto* tracer = registered_context->device_thread_trace.get();
+    ASSERT_NE(tracer, nullptr);
+
+    tracer->resource_init();
+
+    ROCPROFILER_CALL(rocprofiler_start_context(ctx), "context start failed");
+    thread_trace::start_active_contexts();
+
+    hsa_queue_t* late_raw_queue = nullptr;
+    ASSERT_EQ(hsa_queue_create(agent.get_hsa_agent(),
+                               64,
+                               HSA_QUEUE_TYPE_MULTI,
+                               nullptr,
+                               nullptr,
+                               UINT32_MAX,
+                               UINT32_MAX,
+                               &late_raw_queue),
+              HSA_STATUS_SUCCESS);
+    auto late_queue = std::make_unique<hsa::Queue>(agent,
+                                                   controller->get_core_table(),
+                                                   controller->get_ext_table(),
+                                                   late_raw_queue,
+                                                   [](write_interceptor_t, void*) {});
+    const auto write_idx_before_add = hsa_queue_load_write_index_relaxed(late_raw_queue);
+    controller->add_queue(late_raw_queue, std::move(late_queue), true, false);
+
+    const auto& agent_tracer = tracer->get_agents().at(agent.get_rocp_agent()->id);
+    if(agent_tracer->requires_application_queue_control())
+    {
+        // Creating a compute queue while multi-buffer ATT is active must submit and retire
+        // one queue-local COMPUTE_THREAD_TRACE_ENABLE packet on that queue.
+        EXPECT_EQ(hsa_queue_load_write_index_relaxed(late_raw_queue), write_idx_before_add + 1u);
+        EXPECT_EQ(hsa_queue_load_read_index_scacquire(late_raw_queue), write_idx_before_add + 1u);
+    }
+
+    tracer->stop_context();
+    tracer->resource_deinit();
+    controller->destroy_queue(late_raw_queue);
+    ASSERT_EQ(hsa_queue_destroy(late_raw_queue), HSA_STATUS_SUCCESS);
+
+    ROCPROFILER_CALL(rocprofiler_stop_context(ctx), "context stop failed");
     context::pop_client(1);
 }
 

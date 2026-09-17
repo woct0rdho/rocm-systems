@@ -53,6 +53,7 @@ class QueueController
 public:
     using agent_callback_tuple_t = std::tuple<rocprofiler_agent_t, queue_callbacks_t>;
     using queue_iterator_cb_t    = std::function<void(const Queue*)>;
+    using queue_create_cb_t      = std::function<void(const Queue&)>;
     using callback_iterator_cb_t = std::function<void(ClientID, const agent_callback_tuple_t&)>;
     using queue_map_t            = std::unordered_map<hsa_queue_t*, std::unique_ptr<Queue>>;
     using agent_cache_map_t      = std::unordered_map<uint32_t, AgentCache>;
@@ -90,6 +91,10 @@ public:
     ClientID add_callback(std::optional<rocprofiler_agent_t>, queue_callbacks_t callbacks);
     void     remove_callback(ClientID);
 
+    // Observe newly registered compute queues after QueueController locks are released.
+    ClientID add_queue_create_callback(queue_create_cb_t callback);
+    void     remove_queue_create_callback(ClientID);
+
     const CoreApiTable& get_core_table() const { return _core_table; }
     const AmdExtTable&  get_ext_table() const { return _ext_table; }
 
@@ -99,6 +104,7 @@ public:
     agent_cache_map_t& get_supported_agents();
 
     const Queue* get_queue(const hsa_queue_t&) const;
+    const Queue* get_queue(uint64_t hsa_queue_id) const;
 
     void iterate_queues(const queue_iterator_cb_t&) const;
     void set_queue_state(queue_state state, hsa_queue_t* hsa_queue);
@@ -143,12 +149,16 @@ public:
 
 private:
     using client_id_map_t  = std::unordered_map<ClientID, agent_callback_tuple_t>;
+    using queue_create_map_t = std::unordered_map<ClientID, queue_create_cb_t>;
     using resource_alloc_t = void(const AgentCache&, const CoreApiTable&, const AmdExtTable&);
 
-    CoreApiTable                          _core_table         = {};
-    AmdExtTable                           _ext_table          = {};
-    common::Synchronized<queue_map_t>     _queues             = {};
-    common::Synchronized<client_id_map_t> _callback_cache     = {};
+    void notify_queue_created(hsa_queue_t* id);
+
+    CoreApiTable                            _core_table             = {};
+    AmdExtTable                             _ext_table              = {};
+    common::Synchronized<queue_map_t>       _queues                 = {};
+    common::Synchronized<client_id_map_t>   _callback_cache         = {};
+    common::Synchronized<queue_create_map_t> _queue_create_callbacks = {};
     agent_cache_map_t                     _supported_agents   = {};
     std::atomic<bool>                     _serialized_enabled = {false};
     common::Synchronized<

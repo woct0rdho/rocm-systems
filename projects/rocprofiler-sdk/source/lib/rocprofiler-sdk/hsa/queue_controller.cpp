@@ -505,6 +505,7 @@ QueueController::add_queue(hsa_queue_t*           id,
     if(is_compute)
     {
         queue_interposition::create_queue_state(id);
+        notify_queue_created(id);
     }
 }
 
@@ -667,6 +668,40 @@ QueueController::remove_callback(ClientID id)
     });
 }
 
+ClientID
+QueueController::add_queue_create_callback(queue_create_cb_t callback)
+{
+    static auto next_id   = std::atomic<ClientID>{1};
+    ClientID    return_id = next_id.fetch_add(1, std::memory_order_relaxed);
+    _queue_create_callbacks.wlock(
+        [&](auto& map) { map.emplace(return_id, std::move(callback)); });
+    return return_id;
+}
+
+void
+QueueController::remove_queue_create_callback(ClientID id)
+{
+    _queue_create_callbacks.wlock([&](auto& map) { map.erase(id); });
+}
+
+void
+QueueController::notify_queue_created(hsa_queue_t* id)
+{
+    if(id == nullptr) return;
+    auto callbacks = std::vector<queue_create_cb_t>{};
+    _queue_create_callbacks.rlock([&](const auto& map) {
+        callbacks.reserve(map.size());
+        for(const auto& [_, cb] : map)
+            if(cb) callbacks.emplace_back(cb);
+    });
+    if(callbacks.empty()) return;
+
+    const auto* queue = get_queue(*id);
+    if(queue == nullptr) return;
+    for(const auto& cb : callbacks)
+        cb(*queue);
+}
+
 void
 QueueController::init(CoreApiTable& core_table, AmdExtTable& ext_table)
 {
@@ -719,15 +754,21 @@ QueueController::init(CoreApiTable& core_table, AmdExtTable& ext_table)
 const Queue*
 QueueController::get_queue(const hsa_queue_t& _hsa_queue) const
 {
+    return get_queue(_hsa_queue.id);
+}
+
+const Queue*
+QueueController::get_queue(uint64_t hsa_queue_id) const
+{
     return _queues.rlock(
-        [](const queue_map_t& _data, const hsa_queue_t& _inp) -> const Queue* {
+        [](const queue_map_t& _data, uint64_t _inp) -> const Queue* {
             for(const auto& itr : _data)
             {
-                if(itr.first->id == _inp.id) return itr.second.get();
+                if(itr.first->id == _inp) return itr.second.get();
             }
             return nullptr;
         },
-        _hsa_queue);
+        hsa_queue_id);
 }
 
 common::Synchronized<hsa::profiler_serializer>&

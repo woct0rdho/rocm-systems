@@ -90,6 +90,8 @@ def _sampling_architecture(gfx_target_version):
     minor = (gfx_target_version // 100) % 100
     if major == 9:
         return 90000
+    if major == 11 and minor == 5:
+        return 110500
     if major == 12:
         return 120500 if minor == 5 else 120000
     return 0
@@ -129,9 +131,10 @@ def _sample_gfx_versions(json_data):
 
 def _arbiter_pipes(gfx_target_version):
     major = (gfx_target_version // 10000) % 100
+    minor = (gfx_target_version // 100) % 100
     if major == 9:
         return _ARB_PIPES + _GFX9_ARB_PIPES
-    if major == 12:
+    if major == 12 or (major == 11 and minor == 5):
         return _ARB_PIPES + _GFX12_ARB_PIPES
     return _ARB_PIPES
 
@@ -180,7 +183,7 @@ def _field_pairs(record, stochastic, gfx_target_version=0):
             pairs.append(
                 ("arb_state_stall_" + pipe, snapshot["arb_state_stall_" + pipe], False)
             )
-        if gfx_major == 12 and gfx_minor == 5:
+        if (gfx_major == 12 and gfx_minor == 5) or (gfx_major == 11 and gfx_minor == 5):
             pairs.append(("sampling_lock_error", snapshot["lck_err"], False))
 
         flags = record.get("flags", {})
@@ -485,7 +488,7 @@ def test_rocpd_architecture_fields(rocpd_connection):
             )
             if version == 90000:
                 expected.add("dual_issue_valu")
-            if version == 120500:
+            if version in (110500, 120500):
                 expected.add("sampling_lock_error")
             if any(name.startswith("memory_counter_") for name in actual):
                 assert version in (120000, 120500)

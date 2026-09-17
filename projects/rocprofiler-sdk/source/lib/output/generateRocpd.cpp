@@ -1175,6 +1175,7 @@ enum class pc_sample_arch
 {
     unknown,
     gfx9,
+    gfx115,
     gfx12,
     gfx1250,
 };
@@ -1186,6 +1187,7 @@ get_pc_sample_arch(uint32_t gfx_target_version)
     const auto minor = (gfx_target_version / 100) % 100;
     if(major == 12 && minor == 5) return pc_sample_arch::gfx1250;
     if(major == 12) return pc_sample_arch::gfx12;
+    if(major == 11 && minor == 5) return pc_sample_arch::gfx115;
     if(major == 9) return pc_sample_arch::gfx9;
     return pc_sample_arch::unknown;
 }
@@ -1553,8 +1555,10 @@ make_pc_sample_layout(bool has_memory_counters)
     if constexpr(IsStochastic)
     {
         append_pc_sample_snapshot_fields<Arch>(out);
-        if constexpr(Arch >= pc_sample_arch::gfx12) append_pc_sample_gfx12_snapshot_fields(out);
-        if constexpr(Arch == pc_sample_arch::gfx1250) append_pc_sample_gfx1250_snapshot_fields(out);
+        if constexpr(Arch == pc_sample_arch::gfx115 || Arch >= pc_sample_arch::gfx12)
+            append_pc_sample_gfx12_snapshot_fields(out);
+        if constexpr(Arch == pc_sample_arch::gfx115 || Arch == pc_sample_arch::gfx1250)
+            append_pc_sample_gfx1250_snapshot_fields(out);
         if constexpr(Arch >= pc_sample_arch::gfx12)
         {
             if(has_memory_counters) append_pc_sample_gfx12_memory_counter_fields(out);
@@ -3242,6 +3246,9 @@ write_rocpd(
                 if(arch == pc_sample_arch::gfx12)
                     return make_pc_sample_layout<is_stochastic, pc_sample_arch::gfx12, sample_t>(
                         has_memory_counters);
+                if(arch == pc_sample_arch::gfx115)
+                    return make_pc_sample_layout<is_stochastic, pc_sample_arch::gfx115, sample_t>(
+                        has_memory_counters);
                 if(arch == pc_sample_arch::gfx9)
                     return make_pc_sample_layout<is_stochastic, pc_sample_arch::gfx9, sample_t>(
                         has_memory_counters);
@@ -3259,6 +3266,11 @@ write_rocpd(
                 {
                     schema_name += "_unknown_arch";
                     schema_desc += ", architecture unavailable; shared fields only";
+                }
+                else if(arch == pc_sample_arch::gfx115)
+                {
+                    schema_name += "_gfx115";
+                    schema_desc += ", GFX11.5 layout";
                 }
                 else if(arch == pc_sample_arch::gfx12)
                 {

@@ -280,7 +280,7 @@ public:
             SET_REG_FIELD_BITS(GRBM_GFX_INDEX, SE_INDEX, se_index) |
             SET_REG_FIELD_BITS(GRBM_GFX_INDEX, SA_INDEX, sa_index) |
             SET_REG_FIELD_BITS(
-                GRBM_GFX_INDEX, INSTANCE_INDEX, ((wgp_index << 2) | (instance_index << 1)));
+                GRBM_GFX_INDEX, INSTANCE_INDEX, ((wgp_index << 2) | instance_index));
         return grbm_gfx_index;
     }
 

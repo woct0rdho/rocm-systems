@@ -305,3 +305,25 @@ TEST(PmcBuilderHarvestTest, UBGuards)
             EXPECT_EQ(active[block], 0u) << "block " << block;
     }
 }
+
+// Per-WGP multi-instance blocks (TCP, TD, TA) address the two CU instances within
+// each WGP via bit 0 of GRBM_GFX_INDEX.INSTANCE_INDEX: ((wgp << 2) | instance),
+// matching gfx12 rather than shifting instance_index into bit 1.
+TEST(PmcBuilderHarvestTest, Gfx11WgpInstanceIndexSelectsLowBit)
+{
+    for(uint32_t wgp = 0; wgp < 5; ++wgp)
+    {
+        const uint32_t idx0 = gfx11_cntx_prim::grbm_inst_se_sh_wgp_index_value(
+            /*instance_index=*/0, /*se_index=*/1, /*sa_index=*/1, wgp);
+        const uint32_t idx1 = gfx11_cntx_prim::grbm_inst_se_sh_wgp_index_value(
+            /*instance_index=*/1, /*se_index=*/1, /*sa_index=*/1, wgp);
+
+        const uint32_t inst_field0 =
+            (idx0 & GRBM_GFX_INDEX__INSTANCE_INDEX_MASK) >> GRBM_GFX_INDEX__INSTANCE_INDEX__SHIFT;
+        const uint32_t inst_field1 =
+            (idx1 & GRBM_GFX_INDEX__INSTANCE_INDEX_MASK) >> GRBM_GFX_INDEX__INSTANCE_INDEX__SHIFT;
+
+        EXPECT_EQ(inst_field0, (wgp << 2) | 0u);
+        EXPECT_EQ(inst_field1, (wgp << 2) | 1u);
+    }
+}

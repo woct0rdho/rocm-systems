@@ -145,6 +145,21 @@ TEST(CounterDimensionsTest, HarvestedGfx11UsesPhysicalWgpSpan)
     EXPECT_THAT(get_values(coordinates), testing::ElementsAre(0, 0, 1, 0));
 }
 
+TEST(CounterDimensionsTest, Gfx1151TaUsesWgpSaAndExplicitInstance)
+{
+    const auto agent = register_partial_wgp_agent("gfx1151-ta-wgp-coordinate-test");
+
+    // 2 instances/WGP x 2 SE x 2 SA x 5 physical WGP slots: instance 1, SE 1, SA 1, WGP 4.
+    constexpr uint64_t counter_id  = ((((1 * 2) + 1) * 2 + 1) * 5) + 4;
+    coordinate_vec_t   coordinates = {};
+    ASSERT_EQ(
+        iterate_coordinates(agent, HSA_VEN_AMD_AQLPROFILE_BLOCK_NAME_TA, counter_id, coordinates),
+        HSA_STATUS_SUCCESS);
+    EXPECT_THAT(get_names(coordinates), testing::ElementsAre("INSTANCE", "SE", "SA", "WGP"));
+    EXPECT_THAT(get_extents(coordinates), testing::ElementsAre(2, 2, 2, 5));
+    EXPECT_THAT(get_values(coordinates), testing::ElementsAre(1, 1, 1, 4));
+}
+
 TEST(CounterDimensionsTest, Gfx12UnavailableWgpUsesPhysicalWgpSpan)
 {
     const auto agent = register_partial_wgp_agent("gfx1201-unavailable-wgp-coordinate-test");

@@ -58,7 +58,10 @@ Gfx115xFactory::Gfx115xFactory(const AgentInfo* agent_info, const GpuBlockInfo**
             case Gl2aCounterBlockId: block_info->instance_count = 4; break;
             case Gl2cCounterBlockId: block_info->instance_count = 8; break;
             case TcpCounterBlockId: block_info->instance_count = 2; break;
-            case TaCounterBlockId: block_info->instance_count = 2; break;
+            case TaCounterBlockId:
+                block_info->instance_count = 2;
+                block_info->attr |= CounterBlockSaAttr | CounterBlockWgpAttr;
+                break;
             case TdCounterBlockId: block_info->instance_count = 2; break;
             default: break;
         }

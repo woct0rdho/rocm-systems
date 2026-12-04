@@ -834,20 +834,73 @@ metadata::get_string_entry(size_t key) const
     return ret;
 }
 
+std::vector<std::string>
+metadata::get_pc_sample_instructions() const
+{
+    return instruction_cache.rlock([](const auto& cache) {
+        return std::vector<std::string>{cache.instructions.begin(), cache.instructions.end()};
+    });
+}
+
+std::vector<std::string>
+metadata::get_pc_sample_comments() const
+{
+    return instruction_cache.rlock([](const auto& cache) {
+        return std::vector<std::string>{cache.comments.begin(), cache.comments.end()};
+    });
+}
+
+std::string_view
+metadata::get_instruction(int64_t index) const
+{
+    return instruction_cache.rlock(
+        [](const auto& cache, int64_t idx) -> std::string_view {
+            return cache.instructions.at(idx);
+        },
+        index);
+}
+
+std::string_view
+metadata::get_comment(int64_t index) const
+{
+    return instruction_cache.rlock(
+        [](const auto& cache, int64_t idx) -> std::string_view { return cache.comments.at(idx); },
+        index);
+}
+
 int64_t
 metadata::get_instruction_index(rocprofiler_pc_t record)
 {
     inst_t ins;
     ins.code_object_id     = record.code_object_id;
     ins.code_object_offset = record.code_object_offset;
-    auto itr               = indexes.find(ins);
-    if(itr != indexes.end()) return itr->second;
-    auto idx            = instruction_decoder.size();
+
+    if(auto existing = instruction_cache.rlock(
+           [](const auto& cache, const inst_t& key) -> std::optional<int64_t> {
+               if(auto itr = cache.indexes.find(key); itr != cache.indexes.end())
+                   return static_cast<int64_t>(itr->second);
+               return std::nullopt;
+           },
+           ins))
+    {
+        return *existing;
+    }
+
     auto pc_instruction = decode_instruction(record);
-    instruction_decoder.emplace_back(pc_instruction->inst);
-    instruction_comment.emplace_back(pc_instruction->comment);
-    indexes.emplace(ins, idx);
-    return idx;
+    if(!pc_instruction) return -1;
+
+    return instruction_cache.wlock(
+        [](auto& cache, const inst_t& key, instruction_t& decoded) -> int64_t {
+            if(auto itr = cache.indexes.find(key); itr != cache.indexes.end())
+                return static_cast<int64_t>(itr->second);
+            const auto idx = cache.instructions.size();
+            cache.instructions.emplace_back(std::move(decoded.inst));
+            cache.comments.emplace_back(std::move(decoded.comment));
+            cache.indexes.emplace(key, idx);
+            return static_cast<int64_t>(idx);
+        },
+        ins,
+        *pc_instruction);
 }
 
 void

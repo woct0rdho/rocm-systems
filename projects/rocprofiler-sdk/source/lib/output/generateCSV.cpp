@@ -898,9 +898,21 @@ generate_csv(const output_config&                                              c
             if(record.inst_index == -1)
             {
                 auto        row_ss = std::stringstream{};
-                std::string inst_comment =
-                    "Unrecognized code object id, physical virtual address of PC:" +
-                    std::to_string(record.pc_sample_record.pc.code_object_offset);
+                std::string inst_comment;
+                if(record.pc_sample_record.pc.code_object_id == ROCPROFILER_CODE_OBJECT_ID_NONE)
+                {
+                    inst_comment =
+                        "Unrecognized code object id, physical virtual address of PC:" +
+                        std::to_string(record.pc_sample_record.pc.code_object_offset);
+                }
+                else
+                {
+                    inst_comment =
+                        "Decode unavailable for code object id " +
+                        std::to_string(record.pc_sample_record.pc.code_object_id) +
+                        " at offset " +
+                        std::to_string(record.pc_sample_record.pc.code_object_offset);
+                }
                 rocprofiler::tool::csv::pc_sampling_host_trap_csv_encoder::write_row(
                     row_ss,
                     record.pc_sample_record.timestamp,
@@ -964,10 +976,23 @@ generate_csv(const output_config&                                               
             std::string inst_comment;
             if(record.inst_index == -1)
             {
-                // A sample originates from a blit kernel or self-modifying code,
-                // so instruction cannot be decoded
-                inst_comment = "Unrecognized code object id, physical virtual address of PC:" +
-                               std::to_string(record.pc_sample_record.pc.code_object_offset);
+                if(record.pc_sample_record.pc.code_object_id == ROCPROFILER_CODE_OBJECT_ID_NONE)
+                {
+                    // A sample originates from a blit kernel or self-modifying code,
+                    // so instruction cannot be decoded
+                    inst_comment = "Unrecognized code object id, physical virtual address of PC:" +
+                                   std::to_string(record.pc_sample_record.pc.code_object_offset);
+                }
+                else
+                {
+                    // A sample has a known code object id, but the offset is outside
+                    // decodable .text (e.g. a wave retiring past s_endpgm).
+                    inst_comment =
+                        "Decode unavailable for code object id " +
+                        std::to_string(record.pc_sample_record.pc.code_object_id) +
+                        " at offset " +
+                        std::to_string(record.pc_sample_record.pc.code_object_offset);
+                }
             }
             else
             {

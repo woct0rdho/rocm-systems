@@ -1914,10 +1914,11 @@ pc_sampling_callback(rocprofiler_context_id_t /* context_id*/,
 
                 auto instruction_index = get_instruction_index(pc_sample->pc);
 
-                // For unknown code objects/agents, we simply provide samples as is.
-                // In other cases, we try to verify them first.
+                // For unknown code objects/agents or undecodable PCs (e.g. retiring past
+                // s_endpgm at the end of .text), provide samples as is; otherwise verify them.
                 auto verification_status = ROCPROFILER_STATUS_SUCCESS;
-                if(pc_sample->pc.code_object_id != ROCPROFILER_CODE_OBJECT_ID_NONE)
+                if(pc_sample->pc.code_object_id != ROCPROFILER_CODE_OBJECT_ID_NONE &&
+                   instruction_index >= 0)
                 {
                     if(auto agent_id = CHECK_NOTNULL(tool_metadata)
                                            ->get_code_object_agent(pc_sample->pc.code_object_id))

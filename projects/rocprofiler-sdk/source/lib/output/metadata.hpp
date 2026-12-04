@@ -48,6 +48,7 @@
 #include <fmt/format.h>
 
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <optional>
 #include <string>
@@ -209,11 +210,11 @@ struct metadata
     counter_dimension_vec_t  get_counter_dimension_info() const;
     spm_config_vec_t         get_spm_config_info(rocprofiler_agent_id_t _val) const;
     pc_sample_config_vec_t   get_pc_sample_config_info(rocprofiler_agent_id_t _val) const;
-    std::vector<std::string> get_pc_sample_instructions() const { return instruction_decoder; }
-    std::vector<std::string> get_pc_sample_comments() const { return instruction_comment; }
-    std::string_view get_instruction(int64_t index) const { return instruction_decoder.at(index); }
-    std::string_view get_comment(int64_t index) const { return instruction_comment.at(index); }
-    int64_t          get_instruction_index(rocprofiler_pc_t record);
+    std::vector<std::string> get_pc_sample_instructions() const;
+    std::vector<std::string> get_pc_sample_comments() const;
+    std::string_view         get_instruction(int64_t index) const;
+    std::string_view         get_comment(int64_t index) const;
+    int64_t                  get_instruction_index(rocprofiler_pc_t record);
     void add_decoder(rocprofiler_code_object_info_t* obj_data_v, bool capture_content_hash);
     code_object_load_info_vec_t get_code_object_load_info() const;
     std::optional<std::string>  get_code_object_content_hash(uint64_t code_obj_id) const;
@@ -251,13 +252,19 @@ struct metadata
     bool               is_runtime_initialized(rocprofiler_runtime_initialization_operation_t) const;
 
 private:
+    struct instruction_cache_t
+    {
+        // deque keeps element addresses stable across emplace_back so string_view accessors
+        // never dangle under concurrent PC-sampling callbacks.
+        std::deque<std::string>  instructions = {};
+        std::deque<std::string>  comments     = {};
+        std::map<inst_t, size_t> indexes      = {};
+    };
+
     bool                           inprocess_init = false;
     std::unique_ptr<instruction_t> decode_instruction(rocprofiler_pc_t pc);
-    synced_map<code_obj_decoder_t> decoder = {};
-    // TODO: We may have to reserve the vector size based on map size
-    std::vector<std::string> instruction_decoder = {};
-    std::vector<std::string> instruction_comment = {};
-    std::map<inst_t, size_t> indexes             = {};
+    synced_map<code_obj_decoder_t> decoder           = {};
+    synced_map<instruction_cache_t> instruction_cache = {};
 
     synced_map<std::unordered_map<uint64_t, std::string>> code_object_content_hashes = {};
 };

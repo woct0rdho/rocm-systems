@@ -8,7 +8,7 @@ include(GoogleTest)
 set(tool_dir ${CMAKE_CURRENT_SOURCE_DIR}/../../rocprofiler-sdk-tool)
 
 set(tool_test_sources kernel_dispatch_record.cpp kernel_filter_range.cpp
-                      kernel_iteration_filter.cpp)
+                      kernel_iteration_filter.cpp metadata_pc_sampling.cpp)
 
 # compile the GPU-independent tool logic directly into the test so it can be exercised
 # without loading the tool runtime (which requires a GPU)
@@ -20,8 +20,11 @@ target_sources(tool-tests PRIVATE ${tool_test_sources} ${tool_lib_sources})
 target_include_directories(tool-tests PRIVATE ${tool_dir})
 target_link_libraries(
     tool-tests
-    PRIVATE rocprofiler-sdk::rocprofiler-sdk-headers
-            rocprofiler-sdk::rocprofiler-sdk-common-library GTest::gtest
+    PRIVATE rocprofiler-sdk::rocprofiler-sdk-shared-library
+            rocprofiler-sdk::rocprofiler-sdk-headers
+            rocprofiler-sdk::rocprofiler-sdk-common-library
+            rocprofiler-sdk::rocprofiler-sdk-output-library
+            rocprofiler-sdk::rocprofiler-sdk-cereal GTest::gtest
             GTest::gtest_main)
 
 rocprofiler_add_unit_test(

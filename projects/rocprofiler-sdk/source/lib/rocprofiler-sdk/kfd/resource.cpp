@@ -84,12 +84,27 @@ constexpr uint64_t MIN_HWREG_BYTES_PER_CU = 0x1000;
 
 static_assert(AQL_PACKET_SIZE == 64, "KFD AQL queue assumes the standard 64-byte packet size");
 
+inline void
+cpu_relax()
+{
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    __asm__ __volatile__("yield" ::: "memory");
+#endif
+}
+
 template <typename PredicateT, typename DiagnosticT>
 void
 wait_with_diagnostics(PredicateT&& pending, DiagnosticT&& diagnostic, bool spin = false)
 {
-    constexpr auto interval        = std::chrono::seconds{30};
-    auto           next_diagnostic = std::chrono::steady_clock::now() + interval;
+    if(!pending()) return;
+    // Match ROCr's active-wait window (200 us) before sleeping so short AQL/SDMA
+    // completions do not pay Linux's ~50-100 us timer-slack wakeup penalty.
+    constexpr auto active_spin_window = std::chrono::microseconds{200};
+    constexpr auto interval           = std::chrono::seconds{30};
+    const auto     start              = std::chrono::steady_clock::now();
+    auto           next_diagnostic    = start + interval;
     while(pending())
     {
         const auto now = std::chrono::steady_clock::now();
@@ -98,7 +113,11 @@ wait_with_diagnostics(PredicateT&& pending, DiagnosticT&& diagnostic, bool spin 
             diagnostic();
             next_diagnostic = now + interval;
         }
-        if(spin) continue;
+        if(spin || (now - start) < active_spin_window)
+        {
+            cpu_relax();
+            continue;
+        }
         std::this_thread::sleep_for(std::chrono::microseconds(1));
         std::this_thread::yield();
     }
@@ -230,10 +249,19 @@ read_pointer_caught_up(const volatile uint64_t*  rptr,
                        uint64_t                  posted,
                        std::chrono::milliseconds budget)
 {
-    const auto deadline = std::chrono::steady_clock::now() + budget;
-    while(rptr != nullptr && load_acquire(rptr) < posted)
+    if(rptr == nullptr || load_acquire(rptr) >= posted) return true;
+    constexpr auto active_spin_window = std::chrono::microseconds{200};
+    const auto     start              = std::chrono::steady_clock::now();
+    const auto     deadline           = start + budget;
+    while(load_acquire(rptr) < posted)
     {
-        if(std::chrono::steady_clock::now() >= deadline) return false;
+        const auto now = std::chrono::steady_clock::now();
+        if(now >= deadline) return false;
+        if(now - start < active_spin_window)
+        {
+            cpu_relax();
+            continue;
+        }
         std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
     return true;

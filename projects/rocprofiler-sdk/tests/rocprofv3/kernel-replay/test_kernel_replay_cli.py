@@ -389,13 +389,30 @@ def test_att_conflicts_with_replay():
 
 def test_pc_sampling_flag_conflicts_with_replay():
     assert service_conflicts(pc_sampling_beta_enabled=True) == ["PC sampling"]
+    assert service_conflicts(pc_sampling_method="stochastic") == ["PC sampling"]
+    assert service_conflicts(pc_sampling_unit="cycles") == ["PC sampling"]
+    assert service_conflicts(pc_sampling_interval=4096) == ["PC sampling"]
 
 
-def test_pc_sampling_env_conflicts_with_replay():
-    # The beta gate can be opened by environment instead of by flag; both reach the same service.
-    assert service_conflicts(environ={"ROCPROFILER_PC_SAMPLING_BETA_ENABLED": "1"}) == [
+def test_pc_sampling_method_env_conflicts_with_replay():
+    # Active PC sampling configured via ROCPROF_PC_SAMPLING_METHOD conflicts with kernel replay,
+    # whereas "none"/empty leaves PC sampling disabled.
+    assert service_conflicts(environ={"ROCPROF_PC_SAMPLING_METHOD": "stochastic"}) == [
         "PC sampling"
     ]
+    assert service_conflicts(environ={"ROCPROF_PC_SAMPLING_METHOD": "host_trap"}) == [
+        "PC sampling"
+    ]
+    assert service_conflicts(environ={"ROCPROF_PC_SAMPLING_METHOD": "none"}) == []
+    assert service_conflicts(environ={"ROCPROF_PC_SAMPLING_METHOD": ""}) == []
+
+
+def test_pc_sampling_beta_env_alone_does_not_conflict_with_replay():
+    # ROCPROFILER_PC_SAMPLING_BETA_ENABLED only opens the SDK beta gate; without a PC sampling
+    # method/unit/interval request, PC sampling is inactive and must not block kernel replay.
+    assert service_conflicts(environ={"ROCPROFILER_PC_SAMPLING_BETA_ENABLED": "1"}) == []
+    assert service_conflicts(environ={"ROCPROFILER_PC_SAMPLING_BETA_ENABLED": "0"}) == []
+    assert service_conflicts(environ={"ROCPROFILER_PC_SAMPLING_BETA_ENABLED": ""}) == []
 
 
 def test_spm_conflicts_with_replay():
@@ -424,29 +441,12 @@ def test_unset_service_options_do_not_conflict():
     )
 
 
-def test_pc_sampling_env_set_to_zero_still_conflicts():
-    """The gate is presence, not truthiness.
-
-    rocprofv3 opens the PC sampling beta on the variable being set at all, so a user who exported
-    it as 0 still gets the service. If this check tested truthiness instead, that user would be
-    allowed into a replay run that silently collects N times the PC samples they asked for.
-    """
-    assert service_conflicts(environ={"ROCPROFILER_PC_SAMPLING_BETA_ENABLED": "0"}) == [
-        "PC sampling"
-    ]
-
-
-def test_pc_sampling_env_set_to_empty_still_conflicts():
-    assert service_conflicts(environ={"ROCPROFILER_PC_SAMPLING_BETA_ENABLED": ""}) == [
-        "PC sampling"
-    ]
-
-
 def test_pc_sampling_flag_and_env_are_reported_once():
     # Both routes reach the same service; naming it twice would read like two separate problems.
     assert service_conflicts(
         pc_sampling_beta_enabled=True,
-        environ={"ROCPROFILER_PC_SAMPLING_BETA_ENABLED": "1"},
+        pc_sampling_method="stochastic",
+        environ={"ROCPROF_PC_SAMPLING_METHOD": "stochastic"},
     ) == ["PC sampling"]
 
 

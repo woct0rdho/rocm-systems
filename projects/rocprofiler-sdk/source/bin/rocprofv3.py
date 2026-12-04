@@ -1500,6 +1500,24 @@ def has_set_attr(obj, key):
         return False
 
 
+def is_pc_sampling_requested(args, environ=None):
+    """Return True when PC sampling is actually requested via CLI options or env.
+
+    ROCPROFILER_PC_SAMPLING_BETA_ENABLED alone only opens the SDK beta gate and does not
+    start PC sampling without a method/unit/interval configuration.
+    """
+    environ = os.environ if environ is None else environ
+    if (
+        getattr(args, "pc_sampling_beta_enabled", None)
+        or getattr(args, "pc_sampling_unit", None)
+        or getattr(args, "pc_sampling_method", None)
+        or getattr(args, "pc_sampling_interval", None)
+    ):
+        return True
+    method_env = environ.get("ROCPROF_PC_SAMPLING_METHOD", None)
+    return bool(method_env and method_env.strip().lower() not in ("", "none"))
+
+
 def services_conflicting_with_kernel_replay(args, environ=None):
     """Services that kernel replay cannot collect correctly in the same run.
 
@@ -1517,10 +1535,7 @@ def services_conflicting_with_kernel_replay(args, environ=None):
     if getattr(args, "advanced_thread_trace", None):
         conflicts.append("--att")
 
-    if (
-        getattr(args, "pc_sampling_beta_enabled", None)
-        or environ.get("ROCPROFILER_PC_SAMPLING_BETA_ENABLED", None) is not None
-    ):
+    if is_pc_sampling_requested(args, environ):
         conflicts.append("PC sampling")
 
     # SPM is rejected alongside counter collection further down, but that check only looks at
@@ -2452,11 +2467,7 @@ def run(app_args, args, **kwargs):
         update_env("ROCPROFILER_SPM_BETA_ENABLED", True, overwrite=True)
         update_env("ROCPROF_SPM_COUNTER_COLLECTION", True, overwrite=True)
 
-        if (
-            args.pmc
-            or args.pc_sampling_beta_enabled
-            or os.environ.get("ROCPROFILER_PC_SAMPLING_BETA_ENABLED", None) is not None
-        ):
+        if args.pmc or is_pc_sampling_requested(args):
             fatal_error(
                 "SPM feature cannot be enabled along with pc sampling or pmc counter collection"
             )

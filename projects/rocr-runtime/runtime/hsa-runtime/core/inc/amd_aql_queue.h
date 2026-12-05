@@ -254,6 +254,11 @@ class AqlQueue : public core::Queue, private core::LocalSignal, public core::Doo
       uint32_t* compute_tmpring_size,
       std::shared_ptr<std::atomic<uint32_t>>* scratch_users);
 
+  /// @brief COMPUTE_TMPRING_SIZE the queue currently runs with (0 when it has no scratch).
+  /// A retained PM4 command list programs this value so the list inherits the queue's scratch
+  /// configuration instead of resetting it.
+  uint32_t ComputeTmpRingSize() const { return amd_queue_.compute_tmpring_size; }
+
   /// @brief Async reclaim main scratch memory
   void AsyncReclaimMainScratch();
 

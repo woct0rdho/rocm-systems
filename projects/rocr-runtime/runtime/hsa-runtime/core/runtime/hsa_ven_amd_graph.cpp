@@ -69,7 +69,9 @@ class CommandList {
     for (const auto& [queue_id, binding] : queue_ibs_) {
       static_cast<void>(queue_id);
       agent_->system_deallocator()(binding.ib);
-      binding.scratch_users->fetch_sub(1, std::memory_order_release);
+      if (binding.scratch_users != nullptr) {
+        binding.scratch_users->fetch_sub(1, std::memory_order_release);
+      }
     }
     agent_->system_deallocator()(ib_);
   }
@@ -86,21 +88,29 @@ class CommandList {
   uint32_t private_wave64() const { return private_wave64_; }
   bool requires_scratch() const { return private_wave32_ != 0 || private_wave64_ != 0; }
 
+  // Returns the list to submit on |queue_id|. Every list carries one COMPUTE_TMPRING_SIZE
+  // placeholder, so the per-queue copy (cached below) patches it with the queue's own value; a list
+  // therefore executes with the scratch configuration the queue already had, and leaves it behind
+  // unchanged for the AQL packets that follow it.
   void* QueueIb(uint64_t queue_id, uint32_t compute_tmpring_size,
                 const std::shared_ptr<std::atomic<uint32_t>>& scratch_users) {
-    if (!requires_scratch()) {
+    if (tmpring_patch_dword_ >= dwords_) {
       return ib_;
     }
-    if (scratch_users == nullptr) {
+    if (requires_scratch() && scratch_users == nullptr) {
       return nullptr;
     }
     const auto existing = queue_ibs_.find(queue_id);
     if (existing != queue_ibs_.end()) {
-      scratch_users->fetch_sub(1, std::memory_order_release);
+      if (scratch_users != nullptr) {
+        scratch_users->fetch_sub(1, std::memory_order_release);
+      }
       return existing->second.ib;
     }
-    if (compute_tmpring_size == 0 || tmpring_patch_dword_ >= dwords_) {
-      scratch_users->fetch_sub(1, std::memory_order_release);
+    if (requires_scratch() && compute_tmpring_size == 0) {
+      if (scratch_users != nullptr) {
+        scratch_users->fetch_sub(1, std::memory_order_release);
+      }
       return nullptr;
     }
 
@@ -108,7 +118,9 @@ class CommandList {
     void* binding =
         agent_->system_allocator()(bytes, 4096, core::MemoryRegion::AllocateExecutable);
     if (binding == nullptr) {
-      scratch_users->fetch_sub(1, std::memory_order_release);
+      if (scratch_users != nullptr) {
+        scratch_users->fetch_sub(1, std::memory_order_release);
+      }
       return nullptr;
     }
     std::memcpy(binding, ib_, bytes);
@@ -118,7 +130,9 @@ class CommandList {
       queue_ibs_.emplace(queue_id, QueueBinding{binding, scratch_users});
     } catch (...) {
       agent_->system_deallocator()(binding);
-      scratch_users->fetch_sub(1, std::memory_order_release);
+      if (scratch_users != nullptr) {
+        scratch_users->fetch_sub(1, std::memory_order_release);
+      }
       throw;
     }
     return binding;
@@ -437,24 +451,27 @@ hsa_status_t Materialize(hsa_ven_amd_graph_command_list_t handle, hsa_queue_t* q
   }
 
   void* ib = command_list->ib();
+  AMD::AqlQueue* aql_queue = UnwrapAqlQueue(queue);
+  if (aql_queue == nullptr || aql_queue->GetAgent() != command_list->agent()) {
+    return HSA_STATUS_ERROR_INVALID_QUEUE;
+  }
+  // Every list programs COMPUTE_TMPRING_SIZE, so it has to run with the value the queue already
+  // has. Scratch-capable lists additionally reserve the queue's scratch for the lifetime of the
+  // queued copy.
+  uint32_t compute_tmpring_size = aql_queue->ComputeTmpRingSize();
+  std::shared_ptr<std::atomic<uint32_t>> scratch_users;
   if (command_list->requires_scratch()) {
-    AMD::AqlQueue* aql_queue = UnwrapAqlQueue(queue);
-    if (aql_queue == nullptr || aql_queue->GetAgent() != command_list->agent()) {
-      return HSA_STATUS_ERROR_INVALID_QUEUE;
-    }
-    uint32_t compute_tmpring_size = 0;
-    std::shared_ptr<std::atomic<uint32_t>> scratch_users;
     const hsa_status_t scratch_status = aql_queue->GetGraphScratchState(
         command_list->private_wave32(), command_list->private_wave64(),
         &compute_tmpring_size, &scratch_users);
     if (scratch_status != HSA_STATUS_SUCCESS) {
       return scratch_status;
     }
-    ib = command_list->QueueIb(aql_queue->public_handle()->id, compute_tmpring_size,
-                               scratch_users);
-    if (ib == nullptr) {
-      return HSA_STATUS_ERROR_OUT_OF_RESOURCES;
-    }
+  }
+  ib = command_list->QueueIb(aql_queue->public_handle()->id, compute_tmpring_size,
+                             scratch_users);
+  if (ib == nullptr) {
+    return HSA_STATUS_ERROR_OUT_OF_RESOURCES;
   }
 
   struct AqlPm4Ib {

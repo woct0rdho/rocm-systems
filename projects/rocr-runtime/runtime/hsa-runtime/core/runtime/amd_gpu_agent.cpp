@@ -117,6 +117,7 @@ GpuAgent::GpuAgent(HSAuint32 node, const HsaNodeProperties& node_props, bool xna
       enum_index_(index),
       ape1_base_(0),
       sdma_blit_used_mask_(0),
+      sdma_blit_failed_mask_(0),
       scratch_limit_async_threshold_(0),
       scratch_cache_(
           [this](void* base, size_t size, bool large) { ReleaseScratch(base, size, large); }),
@@ -1114,7 +1115,8 @@ void GpuAgent::InitDma() {
   queues_[QueuePCSampling].reset([queue_lambda]() { return queue_lambda(HSA::HSA_AMD_QUEUE_PRIORITY_MAXIMUM); });
 
   // Decide which engine to use for blits.
-  auto blit_lambda = [this](bool prefer_xgmi, lazy_ptr<core::Queue>& queue, bool isHostToDev, uint32_t rec_eng) {
+  auto blit_lambda = [this](bool prefer_xgmi, lazy_ptr<core::Queue>& queue, bool isHostToDev,
+                            uint32_t rec_eng, bool host_device) {
     if (PrefersSdmaBlit()) {
       // On gfx90a ensure that HostToDevice queue is created first and so is placed on SDMA0.
       if ((!prefer_xgmi) && (!isHostToDev) && (supported_isas()[0]->GetMajorVersion() == 9) &&
@@ -1145,6 +1147,23 @@ void GpuAgent::InitDma() {
       if (!properties_.NumSdmaXgmiEngines) {
         rec_eng = -1;
         prefer_xgmi = false;
+      }
+
+      if (host_device) {
+        const uint32_t blit_index = isHostToDev ? BlitHostToDev : BlitDevToHost;
+        if (sdma_blit_failed_mask_.load(std::memory_order_relaxed) & (1u << blit_index)) {
+          // A previous attempt already established that no SDMA queue is
+          // available. Return the failure to the client so it can use its
+          // own shader copy path instead of creating an internal compute
+          // queue, which would consume another scarce CP queue.
+          throw AMD::hsa_exception(HSA_STATUS_ERROR_OUT_OF_RESOURCES,
+                                   "SDMA blit queue unavailable");
+        }
+        auto ret = CreateBlitSdma(prefer_xgmi, rec_eng);
+        if (ret != nullptr) return ret;
+        sdma_blit_failed_mask_.fetch_or(1u << blit_index, std::memory_order_relaxed);
+        throw AMD::hsa_exception(HSA_STATUS_ERROR_OUT_OF_RESOURCES,
+                                 "SDMA blit queue creation failed");
       }
 
       auto ret = CreateBlitSdma(prefer_xgmi, rec_eng);
@@ -1179,15 +1198,16 @@ void GpuAgent::InitDma() {
     return ret;
   });
   blits_[BlitHostToDev].reset(
-      [blit_lambda, this]() { return blit_lambda(false, queues_[QueueBlitOnly], true, 0); });
+      [blit_lambda, this]() { return blit_lambda(false, queues_[QueueBlitOnly], true, 0, true); });
   blits_[BlitDevToHost].reset(
-      [blit_lambda, this]() { return blit_lambda(false, queues_[QueueUtility], false, 1); });
+      [blit_lambda, this]() { return blit_lambda(false, queues_[QueueUtility], false, 1, true); });
 
   // XGMI engines.
   for (uint32_t idx = DefaultBlitCount; idx < blit_cnt_; idx++) {
     const int eng = idx - 1;
-    blits_[idx].reset(
-        [blit_lambda, this, eng]() { return blit_lambda(true, queues_[QueueUtility], false, eng); });
+    blits_[idx].reset([blit_lambda, this, eng]() {
+      return blit_lambda(true, queues_[QueueUtility], false, eng, false);
+    });
   }
 
   // GWS queues.

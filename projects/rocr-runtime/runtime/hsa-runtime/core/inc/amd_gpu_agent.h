@@ -976,6 +976,11 @@ class GpuAgent : public GpuAgentInt {
   // Tracks what SDMA blits have been used since initialization.
   std::atomic<uint32_t> sdma_blit_used_mask_;
 
+  // Host<->device SDMA blits that failed to create a queue. Those directions
+  // stay on the client's shader copy path instead of consuming an internal
+  // compute queue.
+  std::atomic<uint32_t> sdma_blit_failed_mask_;
+
   // Scratch limit thresholds when async scratch is enabled.
   uint64_t scratch_limit_async_threshold_;
 

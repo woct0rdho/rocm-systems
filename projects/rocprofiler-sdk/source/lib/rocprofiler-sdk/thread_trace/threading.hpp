@@ -41,6 +41,14 @@ namespace thread_trace
 rocprofiler_thread_trace_timestamp_t
 convert_timestamp(rocprofiler_agent_id_t agent_id, uint64_t gpu_clock);
 
+// Keep an interval's converted system-clock endpoints monotonic. The HSA
+// tick-to-system-domain conversion is performed separately for each endpoint
+// and can use a slightly different clock correlation, so the later GPU tick
+// may otherwise map a few microseconds before the earlier one.
+void
+normalize_timestamps(rocprofiler_thread_trace_timestamp_t& start,
+                     rocprofiler_thread_trace_timestamp_t& end);
+
 /// Shared state coordinating the single producer and N worker threads.
 ///
 /// Each slot is owned by exactly one consumer thread; the producer hands

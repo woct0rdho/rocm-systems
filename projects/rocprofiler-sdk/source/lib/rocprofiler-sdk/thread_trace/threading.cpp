@@ -70,6 +70,14 @@ convert_timestamp(rocprofiler_agent_id_t agent_id, uint64_t gpu_clock)
     return result;
 }
 
+void
+normalize_timestamps(rocprofiler_thread_trace_timestamp_t& start,
+                     rocprofiler_thread_trace_timestamp_t& end)
+{
+    if(end.gpu_clock < start.gpu_clock) std::swap(start, end);
+    if(end.system_clock < start.system_clock) end.system_clock = start.system_clock;
+}
+
 namespace
 {
 struct trace_callback_data_t
@@ -227,6 +235,7 @@ producer_loop(
                                 rocprofiler_thread_trace_timestamp_t start_ts    = {},
                                 rocprofiler_thread_trace_timestamp_t end_ts      = {}) {
         auto t0 = std::chrono::system_clock::now();
+        normalize_timestamps(start_ts, end_ts);
 
         auto& buffer           = buffers[slot_idx];
         buffer.flags           = flags;

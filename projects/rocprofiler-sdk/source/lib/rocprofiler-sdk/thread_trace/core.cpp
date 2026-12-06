@@ -128,6 +128,7 @@ thread_trace_callback(uint32_t shader, void* buffer, uint64_t size, void* callba
     shader_data.flags            = ROCPROFILER_THREAD_TRACE_SHADER_DATA_FLAGS_END;
     shader_data.start_timestamp  = convert_timestamp(cb_data.agent, clock.start);
     shader_data.end_timestamp    = convert_timestamp(cb_data.agent, clock.latest);
+    normalize_timestamps(shader_data.start_timestamp, shader_data.end_timestamp);
 
     cb_data.cb_fn(shader_data, *cb_data.userdata);
     // The iterator guarantees the last chunk is tagged with END; here we just
